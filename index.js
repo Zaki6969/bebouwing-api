@@ -10,63 +10,37 @@ const GRB_WFS = "https://geoservices.informatievlaanderen.be/overdrachtdiensten/
 
 app.use(express.json());
 
-/**
- * Helper: veilige fetch + JSON
- */
+// ---- helpers ----
 async function getJson(url) {
   const res = await fetch(url);
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Fetch failed ${res.status} ${res.statusText} for ${url}\n${text}`);
+    const t = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status} on ${url}\n${t}`);
   }
   return res.json();
 }
 
-/**
- * Adres → (gebouwId?, coords?)
- * Eerst met postcode; lukt dat niet en er is een gemeente meegegeven, probeer nog eens met gemeentenaam.
- */
-async function resolveAdres({ postcode, gemeente, straat, huisnummer }) {
+// Adres → coords ([lon,lat]); we negeren gebouwId om mismatches te vermijden
+async function adresToCoords({ postcode, gemeente, straat, huisnummer }) {
   const qs = new URLSearchParams({ straatnaam: straat, huisnummer: String(huisnummer) });
   if (postcode) qs.set("postcode", String(postcode));
-  if (!postcode && gemeente) qs.set("gemeentenaam", gemeente);
-
+  else if (gemeente) qs.set("gemeentenaam", String(gemeente));
   const url = `${ADRESMATCH_V2}?${qs.toString()}`;
   const data = await getJson(url);
-
   const a = data?.adressen?.[0];
-  if (!a) return { gebouwId: null, coords: null };
-
-  const gebouwId = a?.gebouw?.id ? a.gebouw.id.split("/").pop() : null;
-  const coords = a?.positie?.point?.coordinates || null; // [lon,lat]
-  return { gebouwId, coords };
+  return a?.positie?.point?.coordinates || null; // [lon, lat] (WGS84)
 }
 
-/**
- * Haal gebouw-geometry via GRB op basis van gebouwId
- */
-async function fetchGebouwGeomById(gebouwId) {
-  const url =
-    `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
-    `&typeNames=GRB:GBG&outputFormat=application/json&srsName=EPSG:4326` +
-    `&CQL_FILTER=ID='${encodeURIComponent(gebouwId)}'`;
-
-  const data = await getJson(url);
-  return data?.features?.[0]?.geometry || null;
-}
-
-/**
- * Zoek dichtstbijzijnde gebouw rond een punt (coords = [lon,lat])
- */
-async function fetchNearestGebouwByPoint(coords, radiusMeters = 60) {
+// Haal gebouwen uit GRB binnen een bbox rond punt; kies voorkeur: bevat punt → anders dichtstbij
+async function gebouwGeomByPoint(coords, radiusMeters = 150) {
   if (!coords) return null;
   const pt = turf.point(coords);
 
-  // bouw een bbox rond het punt (radiusMeters → graden via buffer in km)
-  const radiusKm = Math.max(radiusMeters / 1000, 0.04); // min ~40 m
+  // buffer in km → bbox in EPSG:4326
+  const radiusKm = Math.max(radiusMeters / 1000, 0.05);
   const buffered = turf.buffer(pt, radiusKm, { units: "kilometers" });
   const [minX, minY, maxX, maxY] = turf.bbox(buffered);
-  const bboxStr = `${minX},${minY},${maxX},${maxY}`;
+  const bboxStr = `${minX},${minY},${maxX},${maxY},EPSG:4326`; // sommige servers willen de SRS in bbox
 
   const url =
     `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
@@ -77,53 +51,39 @@ async function fetchNearestGebouwByPoint(coords, radiusMeters = 60) {
   const feats = data?.features || [];
   if (feats.length === 0) return null;
 
-  // kies dichtstbijzijnde polygoon tot het punt
+  // 1) probeer polygon dat het punt bevat
+  for (const f of feats) {
+    const geom = f.geometry;
+    if (!geom) continue;
+    const poly = turf.geometry(geom.type, geom.coordinates);
+    if (turf.booleanPointInPolygon(pt, poly)) {
+      return geom;
+    }
+  }
+
+  // 2) anders: neem dichtstbijzijnde centroid
   let best = null;
   let bestDist = Infinity;
   for (const f of feats) {
-    try {
-      const geom = f.geometry;
-      const poly = turf.geometry(geom.type, geom.coordinates);
-      const d = turf.distance(pt, turf.point(turf.centerOfMass(poly).geometry.coordinates), { units: "meters" });
-      if (d < bestDist) {
-        bestDist = d;
-        best = geom;
-      }
-    } catch {
-      // skip on geometry issues
+    const geom = f.geometry;
+    if (!geom) continue;
+    const poly = turf.geometry(geom.type, geom.coordinates);
+    const c = turf.centerOfMass(poly).geometry.coordinates;
+    const d = turf.distance(pt, turf.point(c), { units: "meters" });
+    if (d < bestDist) {
+      bestDist = d;
+      best = geom;
     }
   }
   return best;
 }
 
-/**
- * Stap 1: gebouw ophalen bij adres
- * - probeer via gebouwId
- * - zoniet: via dichtstbijzijnde gebouw bij coördinaten
- */
-async function getGebouwGeom({ postcode, gemeente, straat, huisnummer }) {
-  const { gebouwId, coords } = await resolveAdres({ postcode, gemeente, straat, huisnummer });
-
-  // 1) via gebouwId
-  if (gebouwId) {
-    const geom = await fetchGebouwGeomById(gebouwId);
-    if (geom) return { gebouwId, gebouwGeom: geom };
-  }
-
-  // 2) fallback via coördinaten → dichtstbijzijnde gebouw
-  const nearGeom = await fetchNearestGebouwByPoint(coords);
-  if (nearGeom) return { gebouwId: null, gebouwGeom: nearGeom };
-
-  return null;
-}
-
-/**
- * Stap 2: buren ophalen (bbox rond doel-gebouw)
- */
-async function getBuren(gebouwGeom, bufferMeters = 50) {
-  const radiusKm = Math.max(bufferMeters / 1000, 0.04);
-  const bbox = turf.bbox(turf.buffer(gebouwGeom, radiusKm, { units: "kilometers" }));
-  const bboxStr = bbox.join(",");
+// Buren binnen bbox rond doel-gebouw; filter zelfde poly eruit
+async function getBuren(gebouwGeom, bufferMeters = 60) {
+  const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
+  const buffered = turf.buffer(target, Math.max(bufferMeters / 1000, 0.05), { units: "kilometers" });
+  const [minX, minY, maxX, maxY] = turf.bbox(buffered);
+  const bboxStr = `${minX},${minY},${maxX},${maxY},EPSG:4326`;
 
   const url =
     `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
@@ -131,67 +91,53 @@ async function getBuren(gebouwGeom, bufferMeters = 50) {
     `&bbox=${bboxStr}`;
 
   const data = await getJson(url);
-  const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
-
-  // filter jezelf eruit
   return (data?.features || [])
     .map(f => f.geometry)
-    .filter(g => !turf.booleanEqual(target, turf.geometry(g.type, g.coordinates)));
+    .filter(g => g && !turf.booleanEqual(target, turf.geometry(g.type, g.coordinates)));
 }
 
-/**
- * Stap 3: bepaal type + alternatief
- * - gebruikt 'touches' met mini-buffer om slivers/gaps te compenseren
- */
+// Hoofdtype + alternatief
+function typesFromTouches(touchesCount) {
+  if (touchesCount === 0) return ["Open bebouwing", "Halfopen bebouwing"];
+  if (touchesCount === 1) return ["Halfopen bebouwing", "Gesloten bebouwing"];
+  return ["Gesloten bebouwing", "Open bebouwing"];
+}
+
+// Kern
 async function bepaalType({ postcode, gemeente, straat, huisnummer }) {
-  const geb = await getGebouwGeom({ postcode, gemeente, straat, huisnummer });
+  const coords = await adresToCoords({ postcode, gemeente, straat, huisnummer });
   const adresLabel = `${straat} ${huisnummer}, ${postcode ?? gemeente ?? ""}`.trim();
 
-  if (!geb?.gebouwGeom) {
+  const gebouwGeom = await gebouwGeomByPoint(coords);
+  if (!gebouwGeom) {
     return { adres: adresLabel, types: ["Onbekend"] };
   }
 
-  const target = turf.geometry(geb.gebouwGeom.type, geb.gebouwGeom.coordinates);
+  const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
 
-  // buren ophalen
-  const buren = await getBuren(geb.gebouwGeom);
+  // mini-buffer om minuscule gaps te compenseren
+  const targetBuf = turf.buffer(target, 0.00008, { units: "kilometers" }); // ~8 cm
+  const buren = await getBuren(gebouwGeom);
 
-  // maak een heel kleine buffer zodat grens-touches niet gemist worden
-  const targetBuf = turf.buffer(target, 0.0001, { units: "kilometers" }); // ~10 cm
-  let touchesCount = 0;
-
+  let touches = 0;
   for (const g of buren) {
     const other = turf.geometry(g.type, g.coordinates);
-    const otherBuf = turf.buffer(other, 0.0001, { units: "kilometers" });
-    // intersectie na mini-buffer ≈ “aanrakend/zeer dicht”
-    if (turf.booleanIntersects(targetBuf, otherBuf)) {
-      touchesCount++;
-    }
+    const otherBuf = turf.buffer(other, 0.00008, { units: "kilometers" });
+    if (turf.booleanIntersects(targetBuf, otherBuf)) touches++;
   }
 
-  let types;
-  if (touchesCount === 0) types = ["Open bebouwing", "Halfopen bebouwing"];
-  else if (touchesCount === 1) types = ["Halfopen bebouwing", "Gesloten bebouwing"];
-  else types = ["Gesloten bebouwing", "Open bebouwing"];
-
-  return { adres: adresLabel, types };
+  return { adres: adresLabel, types: typesFromTouches(touches) };
 }
 
-/* --------------------- ROUTES --------------------- */
+/* ------------------- ROUTES ------------------- */
 
-// Health
 app.get("/", (_req, res) => res.send("Bebouwing API ✅"));
 
-// Enkel adres
-// Ondersteunt beide: ?postcode=...&straat=...&huisnummer=...
-// of               : ?gemeente=...&straat=...&huisnummer=...
 app.get("/bebouwing", async (req, res) => {
   try {
     const { postcode, gemeente, straat, huisnummer } = req.query;
     if ((!postcode && !gemeente) || !straat || !huisnummer) {
-      return res
-        .status(400)
-        .json({ error: "vereist: (postcode OF gemeente), straat, huisnummer" });
+      return res.status(400).json({ error: "vereist: (postcode OF gemeente), straat, huisnummer" });
     }
     const result = await bepaalType({
       postcode: postcode || undefined,
@@ -200,33 +146,32 @@ app.get("/bebouwing", async (req, res) => {
       huisnummer: String(huisnummer),
     });
     res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: String(err?.message || err) });
+  } catch (e) {
+    res.status(500).json({ error: String(e?.message || e) });
   }
 });
 
-// Batch: [{postcode?, gemeente?, straat, huisnummer}]
 app.post("/bebouwing/batch", async (req, res) => {
   try {
     const items = Array.isArray(req.body) ? req.body : [];
     const out = [];
     for (const it of items) {
       // eslint-disable-next-line no-await-in-loop
-      out.push(
-        await bepaalType({
-          postcode: it.postcode || undefined,
-          gemeente: it.gemeente || undefined,
-          straat: String(it.straat),
-          huisnummer: String(it.huisnummer),
-        })
-      );
+      out.push(await bepaalType({
+        postcode: it.postcode || undefined,
+        gemeente: it.gemeente || undefined,
+        straat: String(it.straat),
+        huisnummer: String(it.huisnummer),
+      }));
     }
     res.json(out);
-  } catch (err) {
-    res.status(500).json({ error: String(err?.message || err) });
+  } catch (e) {
+    res.status(500).json({ error: String(e?.message || e) });
   }
 });
 
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
+
