@@ -1,206 +1,212 @@
-// index.js — New API based only on v2 Adresmatch + GRB WFS
-
 import express from "express";
 import fetch from "node-fetch";
 import * as turf from "@turf/turf";
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-
-// External APIs (new only)
-const ADRESMATCH_V2 =
-  "https://api.basisregisters.vlaanderen.be/v2/adresmatch";
-const GRB_WFS =
-  "https://geoservices.informatievlaanderen.be/overdrachtdiensten/GRB/wfs";
-
-// Tunables
-const SEARCH_RADIUS_M = 400;   // bbox radius around address point to find buildings
-const NEIGHBOUR_RADIUS_M = 70; // bbox radius around building to find neighbours
-const TOUCH_BUFFER_CM = 8;     // mini buffer to compensate tiny gaps
-const REQ_TIMEOUT_MS = 12000;
+const PORT = 3000;
 
 app.use(express.json());
 
-// ---------- utils ----------
-function withTimeout(ms, p) {
-  const t = new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout ${ms}ms`)), ms));
-  return Promise.race([t, p]);
-}
+// --- CONFIG ---
+const FLANDERS_BBOX = [2.5, 50.5, 5.5, 51.5]; // Bounding box for Flanders
+const NEARBY_RADIUS_METERS = 50; // Search radius around address point
+const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
 
-async function getJson(url) {
-  const res = await withTimeout(REQ_TIMEOUT_MS, fetch(url, { headers: { Accept: "application/json" } }));
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status} on ${url}\n${body}`);
-  }
-  return res.json();
-}
-
-const mToKm = m => m / 1000;
-
-// ---------- step 1: adres → coords (v2/adresmatch) ----------
-async function adresToCoords({ postcode, gemeente, straat, huisnummer }) {
-  if ((!postcode && !gemeente) || !straat || !huisnummer) return null;
-
-  const qs = new URLSearchParams({
-    straatnaam: String(straat),
-    huisnummer: String(huisnummer),
+// Helper: Geocode address to lat/lon using Nominatim
+async function geocodeAddress(address) {
+  const params = new URLSearchParams({
+    q: address,
+    format: "json",
+    limit: 1,
+    countrycodes: "be", // Restrict to Belgium
+    addressdetails: 1,
   });
-  if (postcode) qs.set("postcode", String(postcode));
-  else qs.set("gemeentenaam", String(gemeente));
 
-  const url = `${ADRESMATCH_V2}?${qs.toString()}`;
-  const data = await getJson(url);
-  return data?.adressen?.[0]?.positie?.point?.coordinates || null; // [lon, lat]
+  const url = `${NOMINATIM_URL}?${params}`;
+  const response = await fetch(url);
+
+  if (!response.ok) {
+    throw new Error(`Nominatim error: ${response.status}`);
+  }
+
+  const data = await response.json();
+
+  if (data.length === 0) {
+    throw new Error("Address not found. Please check spelling or try a different one.");
+  }
+
+  const result = data[0];
+  return {
+    lat: parseFloat(result.lat),
+    lon: parseFloat(result.lon),
+    display_name: result.display_name,
+    boundingbox: result.boundingbox,
+  };
 }
 
-// ---------- step 2: coords → gebouw polygon (GRB WFS, bbox) ----------
-async function gebouwGeomByPoint(coords, radiusM = SEARCH_RADIUS_M) {
-  if (!coords) return { geom: null, dbg: { reason: "no_coords" } };
+// Helper: Fetch nearby buildings via Overpass API around a point
+async function fetchNearbyBuildings(lat, lon, radiusMeters) {
+  const query = `
+[out:json][timeout:25];
+(
+  way["building"](${lat - 0.001},${lon - 0.001},${lat + 0.001},${lon + 0.001});
+  node["building"](${lat - 0.001},${lon - 0.001},${lat + 0.001},${lon + 0.001});
+);
+out body;
+>;
+out skel qt;
+`;
 
-  const pt = turf.point(coords);
-  const buffered = turf.buffer(pt, mToKm(radiusM), { units: "kilometers" });
-  const [minX, minY, maxX, maxY] = turf.bbox(buffered);
-  const bboxStr = `${minX},${minY},${maxX},${maxY}`; // plain bbox + srsName
+  const response = await fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    body: query,
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  });
 
-  const url =
-    `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
-    `&typeNames=GRB:GBG&outputFormat=application/json&srsName=EPSG:4326&bbox=${bboxStr}`;
+  if (!response.ok) throw new Error(`Overpass error: ${response.status}`);
 
-  const data = await getJson(url);
-  const feats = data?.features || [];
-  if (feats.length === 0) return { geom: null, dbg: { reason: "no_features", bbox: bboxStr } };
+  const data = await response.json();
+  const features = [];
 
-  // 1) prefer polygon containing the point
-  for (const f of feats) {
-    const g = f.geometry;
-    if (!g) continue;
-    const poly = turf.geometry(g.type, g.coordinates);
-    if (turf.booleanPointInPolygon(pt, poly)) {
-      return { geom: g, dbg: { chosen: "contains_point", bbox: bboxStr, found: feats.length } };
+  for (const elem of data.elements) {
+    if (elem.type === "way" && elem.geometry) {
+      const polygon = turf.polygon([elem.geometry.map(p => [p.lon, p.lat])], {
+        id: elem.id,
+        type: "building",
+      });
+      features.push(polygon);
+    } else if (elem.type === "node") {
+      // Nodes are points — skip unless you want point buildings (rare)
+      continue;
     }
   }
 
-  // 2) else pick nearest centroid
-  let best = null, bestDist = Infinity;
-  for (const f of feats) {
-    const g = f.geometry;
-    if (!g) continue;
-    const poly = turf.geometry(g.type, g.coordinates);
-    const c = turf.centerOfMass(poly).geometry.coordinates;
-    const d = turf.distance(pt, turf.point(c), { units: "meters" });
-    if (d < bestDist) { bestDist = d; best = g; }
-  }
-  return { geom: best, dbg: { chosen: "nearest_centroid", bbox: bboxStr, found: feats.length, nearestDistM: bestDist } };
+  return features;
 }
 
-// ---------- step 3: find neighbours around building ----------
-async function getNeighbours(gebouwGeom, radiusM = NEIGHBOUR_RADIUS_M) {
-  const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
-  const buffered = turf.buffer(target, mToKm(radiusM), { units: "kilometers" });
-  const [minX, minY, maxX, maxY] = turf.bbox(buffered);
-  const bboxStr = `${minX},${minY},${maxX},${maxY}`;
-
-  const url =
-    `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
-    `&typeNames=GRB:GBG&outputFormat=application/json&srsName=EPSG:4326&bbox=${bboxStr}`;
-
-  const data = await getJson(url);
-  const all = (data?.features || []).map(f => f.geometry).filter(Boolean);
-
-  // remove the same polygon
-  const neighbours = all.filter(g => !turf.booleanEqual(target, turf.geometry(g.type, g.coordinates)));
-
-  return { neighbours, bbox: bboxStr, count: neighbours.length };
+// Convert point + radius to GeoJSON circle (for filtering)
+function createCircle(center, radiusMeters) {
+  return turf.circle(center, radiusMeters / 1000, { steps: 32, units: "kilometers" });
 }
 
-// ---------- primary + alternative mapping ----------
-function typesFromTouches(touches) {
-  if (touches === 0) return ["Open bebouwing", "Halfopen bebouwing"];
-  if (touches === 1) return ["Halfopen bebouwing", "Gesloten bebouwing"];
-  return ["Gesloten bebouwing", "Open bebouwing"];
-}
+// Analyze border status of target building against neighbors
+function analyzeBorderStatus(targetBuilding, allBuildings) {
+  let neighbors = 0;
+  let totalOverlapArea = 0;
 
-// ---------- core ----------
-async function bepaalType({ postcode, gemeente, straat, huisnummer, debug }) {
-  const label = `${straat} ${huisnummer}, ${postcode ?? gemeente ?? ""}`.trim();
+  // Create buffer around target building (to simulate boundary contact)
+  const bufferedTarget = turf.buffer(targetBuilding, 0.00002, { units: "degrees" }); // ~2m
 
-  const coords = await adresToCoords({ postcode, gemeente, straat, huisnummer });
-  if (!coords) return debug
-    ? { adres: label, types: ["Onbekend"], debug: { step: "adres_to_coords_failed" } }
-    : { adres: label, types: ["Onbekend"] };
+  for (const other of allBuildings) {
+    if (other.properties.id === targetBuilding.properties.id) continue;
 
-  const { geom, dbg: gDbg } = await gebouwGeomByPoint(coords, SEARCH_RADIUS_M);
-  if (!geom) return debug
-    ? { adres: label, types: ["Onbekend"], debug: { step: "no_building_in_bbox", ...gDbg } }
-    : { adres: label, types: ["Onbekend"] };
+    const intersection = turf.intersect(bufferedTarget, other);
 
-  // small buffer to avoid missing touching edges due to tiny gaps
-  const cmToKm = TOUCH_BUFFER_CM / 100000; // e.g. 8 cm -> 0.00008 km
-  const target = turf.geometry(geom.type, geom.coordinates);
-  const targetBuf = turf.buffer(target, cmToKm, { units: "kilometers" });
-
-  const { neighbours, bbox: neighBBox, count } = await getNeighbours(geom, NEIGHBOUR_RADIUS_M);
-
-  let touches = 0;
-  for (const n of neighbours) {
-    const otherBuf = turf.buffer(turf.geometry(n.type, n.coordinates), cmToKm, { units: "kilometers" });
-    if (turf.booleanIntersects(targetBuf, otherBuf)) touches++;
+    if (intersection) {
+      neighbors++;
+      totalOverlapArea += turf.area(intersection);
+    }
   }
 
-  const types = typesFromTouches(touches);
-  return debug
-    ? { adres: label, types, debug: { coords, buildingBBox: gDbg?.bbox, neighboursBBox: neighBBox, neighbours: count, touches } }
-    : { adres: label, types };
+  // Heuristic logic:
+  if (neighbors === 0) return { status: 0, neighbors: 0, message: "Isolated building (open)" };
+  if (neighbors >= 3) return { status: 2, neighbors, message: "Fully surrounded by neighbors (closed)" };
+  return { status: 1, neighbors, message: "Partially bordered by neighbors (half-open)" };
 }
 
-// ---------- routes ----------
-app.get("/", (_req, res) => res.send("Bebouwing API (new: v2 adresmatch + GRB WFS) ✅"));
-
-/**
- * GET /bebouwing?postcode=3450&straat=Kwadestraat&huisnummer=10[&debug=1]
- *  or /bebouwing?gemeente=Geetbets&straat=Kwadestraat&huisnummer=10
- */
-app.get("/bebouwing", async (req, res) => {
+// Main route: Accept address and return border status
+app.post("/api/building-border-status", async (req, res) => {
   try {
-    const { postcode, gemeente, straat, huisnummer, debug } = req.query;
-    if ((!postcode && !gemeente) || !straat || !huisnummer) {
-      return res.status(400).json({ error: "vereist: (postcode OF gemeente) + straat + huisnummer" });
+    const { address } = req.body;
+
+    if (!address || typeof address !== "string" || address.trim() === "") {
+      return res.status(400).json({ error: "Address is required and must be a non-empty string." });
     }
-    const out = await bepaalType({
-      postcode: postcode || undefined,
-      gemeente: gemeente || undefined,
-      straat: String(straat),
-      huisnummer: String(huisnummer),
-      debug: String(debug) === "1",
+
+    console.log(`Geocoding address: ${address}`);
+
+    // Step 1: Geocode address
+    const location = await geocodeAddress(address);
+
+    const center = [location.lon, location.lat];
+    console.log(`Geocoded to: ${center}`);
+
+    // Step 2: Fetch all nearby buildings
+    const nearbyBuildings = await fetchNearbyBuildings(location.lat, location.lon, NEARBY_RADIUS_METERS);
+
+    if (nearbyBuildings.length === 0) {
+      return res.json({
+        address,
+        coordinates: center,
+        status: 0,
+        neighbors: 0,
+        message: "No nearby buildings found. Possibly isolated or rural area.",
+      });
+    }
+
+    // Step 3: Find the target building among nearby ones (closest match)
+    // We assume the geocoded point lies inside one of the buildings.
+    let targetBuilding = null;
+
+    for (const building of nearbyBuildings) {
+      if (turf.booleanPointInPolygon(center, building)) {
+        targetBuilding = building;
+        break;
+      }
+    }
+
+    // If no building contains the point, pick the nearest one
+    if (!targetBuilding) {
+      console.log("No building contains the point. Using nearest building.");
+      const distances = nearbyBuildings.map(b => {
+        const centroid = turf.centroid(b);
+        return {
+          building: b,
+          distance: turf.distance(center, centroid.coordinates, { units: "meters" }),
+        };
+      });
+      distances.sort((a, b) => a.distance - b.distance);
+      targetBuilding = distances[0].building;
+    }
+
+    // Step 4: Analyze border status
+    const analysis = analyzeBorderStatus(targetBuilding, nearbyBuildings);
+
+    res.json({
+      address: address.trim(),
+      coordinates: center,
+      status: analysis.status,
+      neighbors: analysis.neighbors,
+      message: analysis.message,
+      targetBuildingId: targetBuilding.properties.id,
+      nearbyBuildingsCount: nearbyBuildings.length,
     });
-    res.json(out);
-  } catch (e) {
-    res.status(500).json({ error: String(e?.message || e) });
+
+  } catch (error) {
+    console.error("Error:", error.message);
+    res.status(500).json({
+      error: "Failed to process request",
+      details: error.message,
+    });
   }
 });
 
-app.post("/bebouwing/batch", async (req, res) => {
-  try {
-    const list = Array.isArray(req.body) ? req.body : [];
-    const out = [];
-    for (const it of list) {
-      // eslint-disable-next-line no-await-in-loop
-      out.push(await bepaalType({
-        postcode: it.postcode || undefined,
-        gemeente: it.gemeente || undefined,
-        straat: String(it.straat),
-        huisnummer: String(it.huisnummer),
-        debug: Boolean(it.debug),
-      }));
+// Test endpoint
+app.get("/api/test", (req, res) => {
+  res.json({
+    message: "✅ Address-based building border API is running!",
+    endpoint: "/api/building-border-status (POST)",
+    example: {
+      address: "Sint-Pietersnieuwstraat 45, 9000 Gent, Belgium",
+      expectedResponse: {
+        status: 2,
+        neighbors: 4,
+        message: "Fully surrounded by neighbors (closed)"
+      }
     }
-    res.json(out);
-  } catch (e) {
-    res.status(500).json({ error: String(e?.message || e) });
-  }
+  });
 });
 
-// ---------- start ----------
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`🚀 Server running at http://localhost:${PORT}`);
 });
