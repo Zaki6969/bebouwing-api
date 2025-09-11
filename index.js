@@ -28,19 +28,18 @@ async function adresToCoords({ postcode, gemeente, straat, huisnummer }) {
   const url = `${ADRESMATCH_V2}?${qs.toString()}`;
   const data = await getJson(url);
   const a = data?.adressen?.[0];
-  return a?.positie?.point?.coordinates || null; // [lon, lat] (WGS84)
+  return a?.positie?.point?.coordinates || null; // [lon, lat]
 }
 
-// Haal gebouwen uit GRB binnen een bbox rond punt; kies voorkeur: bevat punt → anders dichtstbij
+// Haal gebouwen uit GRB binnen een bbox rond punt
 async function gebouwGeomByPoint(coords, radiusMeters = 150) {
   if (!coords) return null;
   const pt = turf.point(coords);
 
-  // buffer in km → bbox in EPSG:4326
   const radiusKm = Math.max(radiusMeters / 1000, 0.05);
   const buffered = turf.buffer(pt, radiusKm, { units: "kilometers" });
   const [minX, minY, maxX, maxY] = turf.bbox(buffered);
-  const bboxStr = `${minX},${minY},${maxX},${maxY},EPSG:4326`; // sommige servers willen de SRS in bbox
+  const bboxStr = `${minX},${minY},${maxX},${maxY},EPSG:4326`;
 
   const url =
     `${GRB_WFS}?service=WFS&version=2.0.0&request=GetFeature` +
@@ -51,7 +50,7 @@ async function gebouwGeomByPoint(coords, radiusMeters = 150) {
   const feats = data?.features || [];
   if (feats.length === 0) return null;
 
-  // 1) probeer polygon dat het punt bevat
+  // 1) polygon dat punt bevat
   for (const f of feats) {
     const geom = f.geometry;
     if (!geom) continue;
@@ -61,7 +60,7 @@ async function gebouwGeomByPoint(coords, radiusMeters = 150) {
     }
   }
 
-  // 2) anders: neem dichtstbijzijnde centroid
+  // 2) anders: dichtstbijzijnde centroid
   let best = null;
   let bestDist = Infinity;
   for (const f of feats) {
@@ -78,7 +77,7 @@ async function gebouwGeomByPoint(coords, radiusMeters = 150) {
   return best;
 }
 
-// Buren binnen bbox rond doel-gebouw; filter zelfde poly eruit
+// Buren binnen bbox rond doel-gebouw
 async function getBuren(gebouwGeom, bufferMeters = 60) {
   const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
   const buffered = turf.buffer(target, Math.max(bufferMeters / 1000, 0.05), { units: "kilometers" });
@@ -114,9 +113,7 @@ async function bepaalType({ postcode, gemeente, straat, huisnummer }) {
   }
 
   const target = turf.geometry(gebouwGeom.type, gebouwGeom.coordinates);
-
-  // mini-buffer om minuscule gaps te compenseren
-  const targetBuf = turf.buffer(target, 0.00008, { units: "kilometers" }); // ~8 cm
+  const targetBuf = turf.buffer(target, 0.00008, { units: "kilometers" }); // mini buffer ~8 cm
   const buren = await getBuren(gebouwGeom);
 
   let touches = 0;
@@ -170,8 +167,6 @@ app.post("/bebouwing/batch", async (req, res) => {
   }
 });
 
-const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
-
